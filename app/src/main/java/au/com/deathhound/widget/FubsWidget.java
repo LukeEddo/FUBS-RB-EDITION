@@ -4,13 +4,18 @@ import android.app.PendingIntent;
 import android.appwidget.AppWidgetManager;
 import android.appwidget.AppWidgetProvider;
 import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothProfile;
 import android.content.*;
 import android.graphics.*;
+import android.net.*;
+import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
+import android.os.Build;
 import android.telephony.TelephonyManager;
 import android.telephony.SignalStrength;
 import android.widget.RemoteViews;
+
 import java.io.InputStream;
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -19,16 +24,25 @@ import java.util.Locale;
 public class FubsWidget extends AppWidgetProvider {
 
     private static final int RED =
-        Color.rgb(255, 35, 45);
+        Color.rgb(255, 30, 40);
 
     private static final int GREEN =
-        Color.rgb(80, 255, 0);
+        Color.rgb(50, 255, 0);
+
+    private static final int YELLOW =
+        Color.rgb(255, 220, 0);
 
     private static final int BLUE =
         Color.rgb(0, 190, 255);
 
     private static final int GREY =
-        Color.rgb(100, 105, 115);
+        Color.rgb(110, 115, 125);
+
+    private static final Typeface FONT =
+        Typeface.create(
+            "sans-serif-black",
+            Typeface.BOLD
+        );
 
     @Override
     public void onUpdate(
@@ -89,7 +103,9 @@ public class FubsWidget extends AppWidgetProvider {
         manager.updateAppWidget(id, views);
     }
 
-    private Bitmap renderDashboard(Context context) {
+    private Bitmap renderDashboard(
+        Context context
+    ) {
 
         Bitmap background;
 
@@ -131,9 +147,17 @@ public class FubsWidget extends AppWidgetProvider {
         int mobile = -1;
         int wifi = -1;
 
-        boolean bluetoothOn = false;
+        int bluetoothLight = YELLOW;
+        int wifiLight = YELLOW;
+        int dataLight = YELLOW;
+
         boolean wifiOn = false;
-        boolean dataOn = false;
+        boolean wifiKnown = false;
+        boolean wifiConnected = false;
+        boolean wifiInternet = false;
+        boolean mobileInternet = false;
+
+        // BATTERY
 
         try {
             BatteryManager bm =
@@ -153,15 +177,43 @@ public class FubsWidget extends AppWidgetProvider {
 
         } catch (Exception ignored) {}
 
+        // BLUETOOTH TRAFFIC LIGHT
+
         try {
             BluetoothAdapter adapter =
                 BluetoothAdapter.getDefaultAdapter();
 
-            bluetoothOn =
-                adapter != null &&
-                adapter.isEnabled();
+            if (adapter == null ||
+                !adapter.isEnabled()) {
+
+                bluetoothLight = RED;
+
+            } else {
+
+                boolean connected =
+                    adapter.getProfileConnectionState(
+                        BluetoothProfile.HEADSET
+                    ) == BluetoothProfile.STATE_CONNECTED
+
+                    || adapter.getProfileConnectionState(
+                        BluetoothProfile.A2DP
+                    ) == BluetoothProfile.STATE_CONNECTED
+
+                    || adapter.getProfileConnectionState(
+                        BluetoothProfile.GATT
+                    ) == BluetoothProfile.STATE_CONNECTED
+
+                    || adapter.getProfileConnectionState(
+                        BluetoothProfile.HEALTH
+                    ) == BluetoothProfile.STATE_CONNECTED;
+
+                bluetoothLight =
+                    connected ? GREEN : YELLOW;
+            }
 
         } catch (Exception ignored) {}
+
+        // WIFI SIGNAL
 
         try {
             WifiManager wm =
@@ -172,18 +224,142 @@ public class FubsWidget extends AppWidgetProvider {
                     );
 
             wifiOn = wm.isWifiEnabled();
+            wifiKnown = true;
 
             if (!wifiOn) {
+
                 wifi = 0;
-            } else if (
-                wm.getConnectionInfo()
-                    .getNetworkId() != -1
-            ) {
-                wifi =
-                    WifiManager.calculateSignalLevel(
-                        wm.getConnectionInfo().getRssi(),
-                        5
+                wifiLight = RED;
+
+            } else {
+
+                WifiInfo info =
+                    wm.getConnectionInfo();
+
+                if (info != null) {
+
+                    int rssi = info.getRssi();
+
+                    if (rssi > -127 && rssi < 0) {
+
+                        wifi =
+                            WifiManager
+                                .calculateSignalLevel(
+                                    rssi, 5
+                                );
+                    }
+
+                    wifiConnected =
+                        info.getSupplicantState() ==
+                        android.net.wifi
+                            .SupplicantState.COMPLETED;
+                }
+            }
+
+        } catch (Exception ignored) {}
+
+        // CHECK INTERNET SEPARATELY
+        // FROM SIGNAL STRENGTH
+
+        try {
+            ConnectivityManager cm =
+                (ConnectivityManager) context
+                    .getSystemService(
+                        Context.CONNECTIVITY_SERVICE
                     );
+
+            for (Network network :
+                cm.getAllNetworks()) {
+
+                NetworkCapabilities caps =
+                    cm.getNetworkCapabilities(
+                        network
+                    );
+
+                if (caps == null) continue;
+
+                boolean validated =
+                    caps.hasCapability(
+                        NetworkCapabilities
+                            .NET_CAPABILITY_VALIDATED
+                    );
+
+                if (caps.hasTransport(
+                    NetworkCapabilities
+                        .TRANSPORT_WIFI
+                )) {
+
+                    wifiConnected = true;
+                    wifiInternet |= validated;
+
+                    if (Build.VERSION.SDK_INT >= 29) {
+
+                        Object info =
+                            caps.getTransportInfo();
+
+                        if (info instanceof WifiInfo) {
+
+                            int rssi =
+                                ((WifiInfo) info)
+                                    .getRssi();
+
+                            if (rssi > -127 &&
+                                rssi < 0) {
+
+                                wifi =
+                                    WifiManager
+                                    .calculateSignalLevel(
+                                        rssi, 5
+                                    );
+                            }
+                        }
+                    }
+                }
+
+                if (caps.hasTransport(
+                    NetworkCapabilities
+                        .TRANSPORT_CELLULAR
+                )) {
+
+                    mobileInternet |= validated;
+                }
+            }
+
+        } catch (Exception ignored) {}
+
+        if (wifiKnown) {
+
+            if (!wifiOn) {
+                wifiLight = RED;
+                wifi = 0;
+
+            } else if (
+                wifiConnected && wifiInternet
+            ) {
+                wifiLight = GREEN;
+
+            } else {
+                wifiLight = YELLOW;
+            }
+        }
+
+        // MOBILE SIGNAL AND DATA
+
+        try {
+            TelephonyManager tm =
+                (TelephonyManager) context
+                    .getSystemService(
+                        Context.TELEPHONY_SERVICE
+                    );
+
+            if (Build.VERSION.SDK_INT >= 28) {
+
+                SignalStrength signal =
+                    tm.getSignalStrength();
+
+                if (signal != null) {
+                    mobile = signal.getLevel();
+                }
             }
 
         } catch (Exception ignored) {}
@@ -195,35 +371,51 @@ public class FubsWidget extends AppWidgetProvider {
                         Context.TELEPHONY_SERVICE
                     );
 
-            if (android.os.Build.VERSION.SDK_INT >= 28) {
-                SignalStrength signal =
-                    tm.getSignalStrength();
+            if (!tm.isDataEnabled()) {
 
-                if (signal != null) {
-                    mobile = signal.getLevel();
-                }
+                dataLight = RED;
+
+            } else if (mobileInternet) {
+
+                dataLight = GREEN;
+
+            } else {
+
+                dataLight = YELLOW;
             }
-
-            dataOn = tm.isDataEnabled();
 
         } catch (Exception ignored) {}
 
-        drawLight(canvas, paint, 296, 117,
-            bluetoothOn);
+        // DRAW TRAFFIC LIGHTS
 
-        drawLight(canvas, paint, 565, 117,
-            wifiOn);
+        drawLight(
+            canvas, paint,
+            296, 117, bluetoothLight
+        );
 
-        drawLight(canvas, paint, 913, 117,
-            dataOn);
+        drawLight(
+            canvas, paint,
+            565, 117, wifiLight
+        );
+
+        drawLight(
+            canvas, paint,
+            913, 117, dataLight
+        );
+
+        // DRAW LIVE DISPLAY PANELS
 
         drawBattery(canvas, paint, battery);
 
         drawMobile(canvas, paint, mobile);
 
-        drawWifi(canvas, paint, wifi, wifiOn);
+        drawWifi(
+            canvas, paint, wifi,
+            wifiOn, wifiKnown,
+            wifiConnected, wifiInternet
+        );
 
-        // Replace the sample update time.
+        // LIVE UPDATE TIME
 
         paint.setColor(Color.BLACK);
 
@@ -235,22 +427,31 @@ public class FubsWidget extends AppWidgetProvider {
             "HH:mm", Locale.getDefault()
         ).format(new Date());
 
-        text(canvas, paint,
+        text(
+            canvas, paint,
             "Updated " + time +
             "  •  Tap for controls",
-            500, 460, 25, Color.WHITE);
+            500, 460, 25, Color.WHITE
+        );
 
         return bitmap;
     }
 
     private void drawLight(
-        Canvas c, Paint p,
-        float x, float y, boolean on
+        Canvas c,
+        Paint p,
+        float x,
+        float y,
+        int colour
     ) {
-        if (!on) return;
 
-        p.setColor(RED);
-        p.setShadowLayer(10, 0, 0, RED);
+        p.setStyle(Paint.Style.FILL);
+        p.setColor(Color.BLACK);
+
+        c.drawCircle(x, y, 15, p);
+
+        p.setColor(colour);
+        p.setShadowLayer(8, 0, 0, colour);
 
         c.drawCircle(x, y, 12, p);
 
@@ -266,11 +467,14 @@ public class FubsWidget extends AppWidgetProvider {
     }
 
     private void drawBattery(
-        Canvas c, Paint p, int battery
+        Canvas c,
+        Paint p,
+        int battery
     ) {
+
         int colour = battery < 0 ? GREY :
             battery <= 15 ? RED :
-            battery <= 30 ? Color.YELLOW :
+            battery <= 30 ? YELLOW :
             GREEN;
 
         p.setColor(Color.WHITE);
@@ -299,31 +503,41 @@ public class FubsWidget extends AppWidgetProvider {
             9, 9, p
         );
 
-        text(c, p,
-            battery < 0 ? "--%" : battery + "%",
-            176, 261, 76, Color.BLACK);
+        text(
+            c, p,
+            battery < 0 ? "--%" :
+            battery + "%",
+            176, 265, 88, Color.BLACK
+        );
 
-        text(c, p, "BATTERY",
-            176, 348, 43, Color.WHITE);
+        text(
+            c, p, "BATTERY",
+            176, 350, 46, Color.WHITE
+        );
 
-        text(c, p,
+        text(
+            c, p,
             battery < 0 ? "Unavailable" :
             battery <= 15 ? "LOW POWER!" :
             "Power on, DH",
-            176, 392, 29, colour);
+            176, 397, 31, colour
+        );
     }
 
     private void drawMobile(
-        Canvas c, Paint p, int level
+        Canvas c,
+        Paint p,
+        int level
     ) {
+
         for (int i = 0; i < 4; i++) {
 
             float x = 407 + i * 48;
             float height = 25 + i * 21;
 
             p.setColor(
-                i < level ? strengthColour(level)
-                : GREY
+                i < level ?
+                strengthColour(level) : GREY
             );
 
             c.drawRoundRect(
@@ -333,22 +547,35 @@ public class FubsWidget extends AppWidgetProvider {
             );
         }
 
-        text(c, p,
-            level < 0 ? "--/4" : level + "/4",
-            500, 307, 76, Color.WHITE);
+        text(
+            c, p,
+            level < 0 ? "--/4" :
+            level + "/4",
+            500, 318, 88, Color.WHITE
+        );
 
-        text(c, p, "MOBILE",
-            500, 350, 43, Color.WHITE);
+        text(
+            c, p, "MOBILE",
+            500, 361, 44, Color.WHITE
+        );
 
-        text(c, p, strengthName(level),
-            500, 392, 36,
-            strengthColour(level));
+        text(
+            c, p, strengthName(level),
+            500, 403, 36,
+            strengthColour(level)
+        );
     }
 
     private void drawWifi(
-        Canvas c, Paint p,
-        int level, boolean enabled
+        Canvas c,
+        Paint p,
+        int level,
+        boolean enabled,
+        boolean known,
+        boolean connected,
+        boolean internet
     ) {
+
         float x = 822;
         float y = 247;
 
@@ -383,20 +610,55 @@ public class FubsWidget extends AppWidgetProvider {
 
         c.drawCircle(x, y - 6, 10, p);
 
-        text(c, p,
-            level < 0 ? "--/4" : level + "/4",
-            822, 307, 76, Color.WHITE);
+        text(
+            c, p,
+            level < 0 ? "--/4" :
+            level + "/4",
+            822, 318, 88, Color.WHITE
+        );
 
-        text(c, p, "WI-FI",
-            822, 350, 43, Color.WHITE);
+        text(
+            c, p, "WI-FI",
+            822, 361, 44, Color.WHITE
+        );
 
-        text(c, p,
-            enabled ? strengthName(level) : "OFF",
-            822, 392, 36,
-            enabled && level > 0 ? BLUE : GREY);
+        String status;
+        int colour;
+
+        if (!known) {
+
+            status = "Unavailable";
+            colour = YELLOW;
+
+        } else if (!enabled) {
+
+            status = "OFF";
+            colour = RED;
+
+        } else if (!connected) {
+
+            status = "Not connected";
+            colour = YELLOW;
+
+        } else if (!internet) {
+
+            status = "No internet";
+            colour = YELLOW;
+
+        } else {
+
+            status = strengthName(level);
+            colour = BLUE;
+        }
+
+        text(
+            c, p, status,
+            822, 403, 34, colour
+        );
     }
 
     private String strengthName(int level) {
+
         switch (level) {
             case 0: return "No signal";
             case 1: return "Weak";
@@ -408,30 +670,44 @@ public class FubsWidget extends AppWidgetProvider {
     }
 
     private int strengthColour(int level) {
+
         if (level < 0) return GREY;
         if (level <= 1) return RED;
-        if (level == 2) return Color.YELLOW;
+        if (level == 2) return YELLOW;
+
         return GREEN;
     }
 
     private void text(
-        Canvas c, Paint p,
+        Canvas c,
+        Paint p,
         String value,
-        float x, float y,
-        float size, int colour
+        float x,
+        float y,
+        float size,
+        int colour
     ) {
+
         p.setStyle(Paint.Style.FILL);
         p.setColor(colour);
         p.setTextSize(size);
         p.setTextAlign(Paint.Align.CENTER);
+        p.setTypeface(FONT);
+        p.setFakeBoldText(true);
 
-        p.setTypeface(
-            Typeface.create(
-                "sans-serif-condensed",
-                Typeface.BOLD
-            )
-        );
+        float maxWidth = 270;
+
+        if (p.measureText(value) > maxWidth &&
+            y > 150 && y < 430) {
+
+            p.setTextSize(
+                size * maxWidth /
+                p.measureText(value)
+            );
+        }
 
         c.drawText(value, x, y, p);
+
+        p.setFakeBoldText(false);
     }
 }
