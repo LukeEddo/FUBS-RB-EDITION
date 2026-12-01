@@ -434,4 +434,4 @@ public class FubsWidget extends AppWidgetProvider {
 
         c.drawText(value, x, y, p);
     }
-             }
+}
