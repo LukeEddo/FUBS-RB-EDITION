@@ -9,6 +9,8 @@
     <application
         android:allowBackup="true"
         android:label="FUBS BC Edition"
+        android:icon="@drawable/fubs_bc_icon"
+        android:roundIcon="@drawable/fubs_bc_icon"
         android:theme="@android:style/Theme.Material.NoActionBar">
 
         <activity
