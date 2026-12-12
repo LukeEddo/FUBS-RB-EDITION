@@ -35,6 +35,10 @@ public class FubsWidget extends AppWidgetProvider {
 
         String action = intent.getAction();
         if (action == null) return;
+        if (WidgetMonitor.STALE.equals(action)) {
+            WidgetMonitor.warn(context, false);
+            return;
+        }
 
         if (
             action.equals(BluetoothAdapter.ACTION_STATE_CHANGED) ||
@@ -51,7 +55,7 @@ public class FubsWidget extends AppWidgetProvider {
         }
     }
 
-    private void refreshAll(Context context) {
+    void refreshAll(Context context) {
         AppWidgetManager manager =
             AppWidgetManager.getInstance(context);
 
@@ -68,54 +72,50 @@ public class FubsWidget extends AppWidgetProvider {
         AppWidgetManager manager,
         int[] ids
     ) {
-        for (int id : ids) {
-            updateWidget(context, manager, id);
+        int[] all = manager.getAppWidgetIds(new ComponentName(context, FubsWidget.class));
+        if (all.length == 0) return;
+        WidgetMonitor.start(context);
+        try {
+            RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.fubs_widget);
+            Bitmap image = renderDashboard(context);
+            if (image == null) {
+                WidgetMonitor.warn(context, true);
+                return;
+            }
+            views.setImageViewBitmap(R.id.widget_image, image);
+            views.setViewVisibility(R.id.stale, android.view.View.GONE);
+            views.setOnClickPendingIntent(R.id.widget_root, PendingIntent.getActivity(
+                context, 0, new Intent(context, MainActivity.class), PendingIntent.FLAG_IMMUTABLE));
+            manager.updateAppWidget(all, views);
+            WidgetMonitor.success(context);
+        } catch (RuntimeException e) {
+            WidgetMonitor.log(e);
+            WidgetMonitor.warn(context, true);
         }
     }
 
-    @Override
-    public void onAppWidgetOptionsChanged(
-        Context context,
-        AppWidgetManager manager,
-        int id,
-        android.os.Bundle options
-    ) {
-        updateWidget(context, manager, id);
+    @Override public void onDisabled(Context c) { WidgetMonitor.stop(c); }
+
+    @Override public void onAppWidgetOptionsChanged(Context c, AppWidgetManager m,
+            int id, android.os.Bundle options) { refreshAll(c); }
+
+    static int percent(int level, int scale) {
+        if (scale <= 0 || level < 0 || level > scale) return -1;
+        return (int)(100L * level / scale);
     }
 
-    private void updateWidget(
-        Context context,
-        AppWidgetManager manager,
-        int id
-    ) {
-        RemoteViews views = new RemoteViews(
-            context.getPackageName(),
-            R.layout.fubs_widget
-        );
+    static String charging(int battery, int plug, int status) {
+        if (plug < 0) return "STATE UNKNOWN";
+        if (plug == 0) return "ON BATTERY";
+        if (battery == 100) return "FULLY CHARGED";
+        if (status == BatteryManager.BATTERY_STATUS_CHARGING) return "CHARGING";
+        if (status == BatteryManager.BATTERY_STATUS_NOT_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_DISCHARGING) return "NOT CHARGING";
+        return "STATE UNKNOWN";
+    }
 
-        Bitmap image = renderDashboard(context);
-
-        if (image != null) {
-            views.setImageViewBitmap(
-                R.id.widget_image, image
-            );
-        }
-
-        Intent intent = new Intent(
-            context, MainActivity.class
-        );
-
-        PendingIntent pending = PendingIntent.getActivity(
-            context, id, intent,
-            PendingIntent.FLAG_UPDATE_CURRENT |
-            PendingIntent.FLAG_IMMUTABLE
-        );
-
-        views.setOnClickPendingIntent(
-            R.id.widget_root, pending
-        );
-
-        manager.updateAppWidget(id, views);
+    static float fill(int battery) {
+        return 213f * Math.max(0, Math.min(100, battery)) / 100f;
     }
 
     private Bitmap renderDashboard(Context context) {
@@ -166,21 +166,17 @@ public class FubsWidget extends AppWidgetProvider {
         boolean wifiInternet = false;
         boolean mobileInternet = false;
 
-        // BATTERY
-
+        String charge = "STATE UNKNOWN";
+        String btIssue = null, mobileIssue = null, wifiIssue = null;
         try {
-            BatteryManager bm = (BatteryManager)
-                context.getSystemService(Context.BATTERY_SERVICE);
-
-            battery = bm.getIntProperty(
-                BatteryManager.BATTERY_PROPERTY_CAPACITY
-            );
-
-            if (battery < 0 || battery > 100) {
-                battery = -1;
+            Intent b = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (b != null) {
+                battery = percent(b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1),
+                    b.getIntExtra(BatteryManager.EXTRA_SCALE, -1));
+                charge = charging(battery, b.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1),
+                    b.getIntExtra(BatteryManager.EXTRA_STATUS, -1));
             }
-
-        } catch (Exception ignored) {}
+        } catch (RuntimeException e) { WidgetMonitor.log(e); }
 
         // BLUETOOTH
 
@@ -188,9 +184,12 @@ public class FubsWidget extends AppWidgetProvider {
             BluetoothAdapter adapter =
                 BluetoothAdapter.getDefaultAdapter();
 
-            if (adapter == null ||
-                adapter.getState() == BluetoothAdapter.STATE_OFF) {
-
+            if (adapter == null) {
+                btIssue = "BT UNSUPPORTED";
+            } else if (Build.VERSION.SDK_INT >= 31 &&
+                    context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != 0) {
+                btIssue = "BT NO PERMISSION";
+            } else if (adapter.getState() == BluetoothAdapter.STATE_OFF) {
                 bluetoothLight = RED;
 
             } else if (adapter.isEnabled()) {
@@ -211,7 +210,10 @@ public class FubsWidget extends AppWidgetProvider {
                 bluetoothLight = connected ? GREEN : YELLOW;
             }
 
-        } catch (Exception ignored) {}
+        } catch (RuntimeException e) {
+            WidgetMonitor.log(e);
+            btIssue = "BT " + (e instanceof SecurityException ? "NO PERMISSION" : "UNAVAILABLE");
+        }
 
         // WIFI SIGNAL
 
@@ -220,10 +222,12 @@ public class FubsWidget extends AppWidgetProvider {
                 context.getApplicationContext()
                     .getSystemService(Context.WIFI_SERVICE);
 
-            wifiKnown = true;
+            if (wm == null) wifiIssue = "UNSUPPORTED";
+            wifiKnown = wm != null;
 
             int state = wm.getWifiState();
 
+            if (state == WifiManager.WIFI_STATE_UNKNOWN) wifiIssue = "UNKNOWN";
             wifiOn = state == WifiManager.WIFI_STATE_ENABLED;
 
             if (state == WifiManager.WIFI_STATE_DISABLED) {
@@ -251,7 +255,10 @@ public class FubsWidget extends AppWidgetProvider {
                 }
             }
 
-        } catch (Exception ignored) {}
+        } catch (RuntimeException e) {
+            WidgetMonitor.log(e);
+            if (wifiIssue == null) wifiIssue = (e instanceof SecurityException ? "NO PERMISSION" : "UNAVAILABLE");
+        }
 
         // INTERNET CONNECTION
 
@@ -300,7 +307,10 @@ public class FubsWidget extends AppWidgetProvider {
                 }
             }
 
-        } catch (Exception ignored) {}
+        } catch (RuntimeException e) {
+            WidgetMonitor.log(e);
+            wifiIssue = (e instanceof SecurityException ? "NO PERMISSION" : "UNAVAILABLE");
+        }
 
         if (wifiOn) {
             wifiLight = wifiConnected && wifiInternet
@@ -311,38 +321,35 @@ public class FubsWidget extends AppWidgetProvider {
             wifi = 0;
         }
 
-        // MOBILE SIGNAL
-
         try {
-            TelephonyManager tm = (TelephonyManager)
-                context.getSystemService(Context.TELEPHONY_SERVICE);
-
-            if (Build.VERSION.SDK_INT >= 28) {
-
-                SignalStrength signal = tm.getSignalStrength();
-
-                if (signal != null) {
-                    mobile = signal.getLevel();
+            TelephonyManager tm = context.getSystemService(TelephonyManager.class);
+            if (android.provider.Settings.Global.getInt(context.getContentResolver(),
+                    android.provider.Settings.Global.AIRPLANE_MODE_ON, 0) != 0)
+                mobileIssue = "AIRPLANE MODE";
+            else if (tm == null || !context.getPackageManager().hasSystemFeature("android.hardware.telephony"))
+                mobileIssue = "UNSUPPORTED";
+            else if (context.checkSelfPermission(android.Manifest.permission.READ_PHONE_STATE) != 0)
+                mobileIssue = "NO PERMISSION";
+            else if (tm.getSimState() == TelephonyManager.SIM_STATE_ABSENT)
+                mobileIssue = "NO SIM";
+            else if (tm.getSimState() != TelephonyManager.SIM_STATE_READY)
+                mobileIssue = "SIM NOT READY";
+            else {
+                dataLight = !tm.isDataEnabled() ? RED : mobileInternet ? GREEN : YELLOW;
+                if (Build.VERSION.SDK_INT < 28) mobileIssue = "UNSUPPORTED";
+                else {
+                    SignalStrength signal = tm.getSignalStrength();
+                    if (signal != null) mobile = signal.getLevel();
+                    else mobileIssue = "UNAVAILABLE";
                 }
             }
-
-        } catch (Exception ignored) {}
-
-        // MOBILE DATA
-
-        try {
-            TelephonyManager tm = (TelephonyManager)
-                context.getSystemService(Context.TELEPHONY_SERVICE);
-
-            if (!tm.isDataEnabled()) {
-                dataLight = RED;
-            } else if (mobileInternet) {
-                dataLight = GREEN;
-            } else {
-                dataLight = YELLOW;
-            }
-
-        } catch (Exception ignored) {}
+        } catch (RuntimeException e) {
+            WidgetMonitor.log(e);
+            mobileIssue = e instanceof SecurityException ? "NO PERMISSION" : "UNAVAILABLE";
+        }
+        if (btIssue != null) bluetoothLight = GREY;
+        if (mobileIssue != null) dataLight = GREY;
+        if (wifiIssue != null) { wifi = -1; wifiLight = GREY; }
 
         // CORRECTED TRAFFIC LIGHT POSITIONS
         // BLUETOOTH | MOBILE DATA | WI-FI
@@ -353,15 +360,15 @@ public class FubsWidget extends AppWidgetProvider {
 
         // DISPLAY PANELS
 
-        drawBattery(canvas, paint, battery);
+        drawBattery(canvas, paint, battery, charge);
 
-        drawMobile(canvas, paint, mobile);
+        drawMobile(canvas, paint, mobile, mobileIssue);
 
         drawWifi(
             canvas, paint, wifi,
             wifiOn, wifiKnown,
             wifiConnected, wifiInternet,
-            wifiLight
+            wifiLight, wifiIssue
         );
 
         // UPDATE TIME
@@ -369,7 +376,7 @@ public class FubsWidget extends AppWidgetProvider {
         paint.setColor(Color.BLACK);
 
         canvas.drawRect(
-            180, 434, 820, 468, paint
+            45, 426, 955, 473, paint
         );
 
         String time = new SimpleDateFormat(
@@ -377,8 +384,8 @@ public class FubsWidget extends AppWidgetProvider {
         ).format(new Date());
 
         text(canvas, paint,
-            "Updated " + time + "  •  Tap for controls",
-            500, 460, 25, Color.WHITE);
+            "Updated " + time + "  •  " + (btIssue == null ? "Tap for controls" : btIssue),
+            500, 461, 36, Color.WHITE);
 
         return bitmap;
     }
@@ -409,7 +416,7 @@ public class FubsWidget extends AppWidgetProvider {
     }
 
     private void drawBattery(
-        Canvas c, Paint p, int battery
+        Canvas c, Paint p, int battery, String charge
     ) {
         int colour = battery < 0 ? GREY :
             battery <= 15 ? RED :
@@ -432,28 +439,23 @@ public class FubsWidget extends AppWidgetProvider {
         );
 
         p.setColor(colour);
-
-        c.drawRoundRect(
-            70, 183, 283, 284, 9, 9, p
-        );
-
-        text(c, p,
-            battery < 0 ? "--%" : battery + "%",
-            176, 261, 76, Color.BLACK);
-
-        text(c, p, "BATTERY",
-            176, 348, 43, Color.WHITE);
-
-        text(c, p,
-            battery < 0 ? "Unavailable" :
-            battery <= 15 ? "LOW POWER!" :
-            "Power on, DH",
-            176, 392, 29, colour);
+        if (battery > 0) {
+            c.save();
+            c.clipRect(70f, 183f, 70f + fill(battery), 284f);
+            c.drawRoundRect(70, 183, 283, 284, 9, 9, p);
+            c.restore();
+        }
+        String label = battery < 0 ? "--%" : battery + "%";
+        p.setShadowLayer(5, 0, 0, Color.BLACK);
+        text(c, p, label, 176, 261, 76, Color.WHITE);
+        p.clearShadowLayer();
+        boolean low = battery >= 0 && battery <= 15;
+        text(c, p, low ? "LOW POWER!" : battery < 0 ? "UNKNOWN" : "BATTERY",
+            176, 348, 43, low ? RED : Color.WHITE);
+        text(c, p, charge, 176, 392, 38, Color.WHITE);
     }
 
-    private void drawMobile(
-        Canvas c, Paint p, int level
-    ) {
+    private void drawMobile(Canvas c, Paint p, int level, String issue) {
         for (int i = 0; i < 4; i++) {
 
             float x = 407 + i * 48;
@@ -476,8 +478,8 @@ public class FubsWidget extends AppWidgetProvider {
         text(c, p, "MOBILE",
             500, 350, 43, Color.WHITE);
 
-        text(c, p, strengthName(level),
-            500, 392, 36, strengthColour(level));
+        text(c, p, issue == null ? strengthName(level) : issue,
+            500, 392, 36, issue == null ? strengthColour(level) : Color.WHITE);
     }
 
     private void drawWifi(
@@ -487,7 +489,7 @@ public class FubsWidget extends AppWidgetProvider {
         boolean known,
         boolean connected,
         boolean internet,
-        int light
+        int light, String issue
     ) {
         float x = 822;
         float y = 247;
@@ -529,7 +531,10 @@ public class FubsWidget extends AppWidgetProvider {
         String status;
         int colour;
 
-        if (!known) {
+        if (issue != null) {
+            status = issue;
+            colour = Color.WHITE;
+        } else if (!known) {
             status = "Unavailable";
             colour = YELLOW;
 
@@ -605,3 +610,4 @@ public class FubsWidget extends AppWidgetProvider {
         c.drawText(value, x, y, p);
     }
 }
+
