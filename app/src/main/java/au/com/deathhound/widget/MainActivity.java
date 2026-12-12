@@ -151,6 +151,24 @@ public class MainActivity extends Activity {
             requestCode, permissions, grantResults
         );
 
+        if (requestCode != 100) return;
+        boolean denied = grantResults.length == 0;
+        for (int result : grantResults)
+            denied |= result != android.content.pm.PackageManager.PERMISSION_GRANTED;
+        if (denied) {
+            new android.app.AlertDialog.Builder(this)
+                .setTitle("Permission missing")
+                .setMessage("Phone allows mobile readings. Nearby devices allows Bluetooth status. Missing readings show NO PERMISSION. You can enable access in App settings → Permissions.")
+                .setPositiveButton("APP SETTINGS", (dialog, which) ->
+                    startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.parse("package:" + getPackageName()))))
+                .setNegativeButton("CLOSE", null).show();
+        }
+        refreshWidget();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
         refreshWidget();
     }
 }
