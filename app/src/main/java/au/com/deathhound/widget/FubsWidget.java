@@ -23,8 +23,374 @@ import java.util.Locale;
 
 public class FubsWidget extends AppWidgetProvider {
 
-    private
-                    if (caps.hasTransport(
+    private static final int RED = Color.rgb(255,35,45);
+    private static final int GREEN = Color.rgb(80,255,0);
+    private static final int YELLOW = Color.rgb(255,220,0);
+    private static final int BLUE = Color.rgb(0,190,255);
+    private static final int GREY = Color.rgb(100,105,115);
+
+    @Override
+    public void onReceive(Context context, Intent intent) {
+        super.onReceive(context, intent);
+
+        String action = intent.getAction();
+        if (action == null) return;
+
+        if (WidgetMonitor.STALE.equals(action)) {
+            WidgetMonitor.warn(context, false);
+            return;
+        }
+
+        if (
+            action.equals(BluetoothAdapter.ACTION_STATE_CHANGED) ||
+            action.equals(BluetoothAdapter.ACTION_CONNECTION_STATE_CHANGED) ||
+            action.equals(WifiManager.WIFI_STATE_CHANGED_ACTION) ||
+            action.equals(WifiManager.NETWORK_STATE_CHANGED_ACTION) ||
+            action.equals(ConnectivityManager.CONNECTIVITY_ACTION) ||
+            action.equals(Intent.ACTION_AIRPLANE_MODE_CHANGED) ||
+            action.equals(Intent.ACTION_POWER_CONNECTED) ||
+            action.equals(Intent.ACTION_POWER_DISCONNECTED) ||
+            action.equals("au.com.deathhound.widget.REFRESH")
+        ) {
+            refreshAll(context);
+        }
+    }
+
+    void refreshAll(Context context) {
+        AppWidgetManager manager =
+            AppWidgetManager.getInstance(context);
+
+        int[] ids = manager.getAppWidgetIds(
+            new ComponentName(context, FubsWidget.class)
+        );
+
+        onUpdate(context, manager, ids);
+    }
+
+    @Override
+    public void onUpdate(
+        Context context,
+        AppWidgetManager manager,
+        int[] ids
+    ) {
+        int[] all = manager.getAppWidgetIds(
+            new ComponentName(context, FubsWidget.class)
+        );
+
+        if (all.length == 0) return;
+
+        WidgetMonitor.start(context);
+
+        try {
+            RemoteViews views = new RemoteViews(
+                context.getPackageName(),
+                R.layout.fubs_widget
+            );
+
+            Bitmap image = renderDashboard(context);
+
+            if (image == null) {
+                WidgetMonitor.warn(context, true);
+                return;
+            }
+
+            views.setImageViewBitmap(
+                R.id.widget_image, image
+            );
+
+            views.setViewVisibility(
+                R.id.stale,
+                android.view.View.GONE
+            );
+
+            views.setOnClickPendingIntent(
+                R.id.widget_root,
+                PendingIntent.getActivity(
+                    context,
+                    0,
+                    new Intent(context, MainActivity.class),
+                    PendingIntent.FLAG_IMMUTABLE
+                )
+            );
+
+            manager.updateAppWidget(all, views);
+            WidgetMonitor.success(context);
+
+        } catch (RuntimeException e) {
+            WidgetMonitor.log(e);
+            WidgetMonitor.warn(context, true);
+        }
+    }
+
+    @Override
+    public void onDisabled(Context c) {
+        WidgetMonitor.stop(c);
+    }
+
+    @Override
+    public void onAppWidgetOptionsChanged(
+        Context c,
+        AppWidgetManager m,
+        int id,
+        android.os.Bundle options
+    ) {
+        refreshAll(c);
+    }
+
+    static int percent(int level, int scale) {
+        if (scale <= 0 || level < 0 || level > scale)
+            return -1;
+
+        return (int)(100L * level / scale);
+    }
+
+    // BATTERY STATUS
+
+    static String charging(
+        int battery,
+        int plug,
+        int status
+    ) {
+        if (battery == 100)
+            return "FULL";
+
+        if (plug < 0)
+            return "STATE UNKNOWN";
+
+        if (plug == 0) {
+            if (battery < 0)
+                return "STATE UNKNOWN";
+
+            return battery <= 15 ? "CRITICAL" :
+                   battery <= 30 ? "LOW" :
+                   "HEALTHY";
+        }
+
+        if (status == BatteryManager.BATTERY_STATUS_CHARGING)
+            return "CHARGING";
+
+        if (status == BatteryManager.BATTERY_STATUS_NOT_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_DISCHARGING)
+            return "NOT CHARGING";
+
+        return "STATE UNKNOWN";
+    }
+
+    static float fill(int battery) {
+        return 213f * Math.max(
+            0, Math.min(100, battery)
+        ) / 100f;
+    }
+
+    private Bitmap renderDashboard(Context context) {
+
+        Bitmap background;
+
+        try (InputStream input =
+            context.getAssets().open("fubs_bc_widget.png")) {
+
+            background = BitmapFactory.decodeStream(input);
+
+        } catch (Exception e) {
+            return null;
+        }
+
+        if (background == null) return null;
+
+        Bitmap bitmap = Bitmap.createBitmap(
+            1000, 500, Bitmap.Config.ARGB_8888
+        );
+
+        Canvas canvas = new Canvas(bitmap);
+
+        Paint paint = new Paint(
+            Paint.ANTI_ALIAS_FLAG |
+            Paint.FILTER_BITMAP_FLAG
+        );
+
+        canvas.drawBitmap(
+            background, null,
+            new Rect(0, 0, 1000, 500),
+            paint
+        );
+
+        background.recycle();
+
+        int battery = -1;
+        int mobile = -1;
+        int wifi = -1;
+
+        int bluetoothLight = YELLOW;
+        int wifiLight = YELLOW;
+        int dataLight = YELLOW;
+
+        boolean wifiOn = false;
+        boolean wifiKnown = false;
+        boolean wifiConnected = false;
+        boolean wifiInternet = false;
+        boolean mobileInternet = false;
+
+        String charge = "STATE UNKNOWN";
+        String btIssue = null;
+        String mobileIssue = null;
+        String wifiIssue = null;
+
+        // BATTERY INFORMATION
+
+        try {
+            Intent b = context.registerReceiver(
+                null,
+                new IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            );
+
+            if (b != null) {
+                battery = percent(
+                    b.getIntExtra(
+                        BatteryManager.EXTRA_LEVEL, -1
+                    ),
+                    b.getIntExtra(
+                        BatteryManager.EXTRA_SCALE, -1
+                    )
+                );
+
+                charge = charging(
+                    battery,
+                    b.getIntExtra(
+                        BatteryManager.EXTRA_PLUGGED, -1
+                    ),
+                    b.getIntExtra(
+                        BatteryManager.EXTRA_STATUS, -1
+                    )
+                );
+            }
+
+        } catch (RuntimeException e) {
+            WidgetMonitor.log(e);
+        }
+
+        // BLUETOOTH
+
+        try {
+            BluetoothAdapter adapter =
+                BluetoothAdapter.getDefaultAdapter();
+
+            if (adapter == null) {
+                btIssue = "BT UNSUPPORTED";
+
+            } else if (
+                Build.VERSION.SDK_INT >= 31 &&
+                context.checkSelfPermission(
+                    android.Manifest.permission.BLUETOOTH_CONNECT
+                ) != 0
+            ) {
+                btIssue = "BT NO PERMISSION";
+
+            } else if (
+                adapter.getState() == BluetoothAdapter.STATE_OFF
+            ) {
+                bluetoothLight = RED;
+
+            } else if (adapter.isEnabled()) {
+
+                boolean connected =
+                    adapter.getProfileConnectionState(
+                        BluetoothProfile.HEADSET
+                    ) == BluetoothProfile.STATE_CONNECTED
+
+                    || adapter.getProfileConnectionState(
+                        BluetoothProfile.A2DP
+                    ) == BluetoothProfile.STATE_CONNECTED
+
+                    || adapter.getProfileConnectionState(
+                        BluetoothProfile.GATT
+                    ) == BluetoothProfile.STATE_CONNECTED;
+
+                bluetoothLight = connected ? GREEN : YELLOW;
+            }
+
+        } catch (RuntimeException e) {
+            WidgetMonitor.log(e);
+
+            btIssue = "BT " +
+                (e instanceof SecurityException
+                ? "NO PERMISSION" : "UNAVAILABLE");
+        }
+
+        // WIFI SIGNAL
+
+        try {
+            WifiManager wm = (WifiManager)
+                context.getApplicationContext()
+                    .getSystemService(Context.WIFI_SERVICE);
+
+            if (wm == null)
+                wifiIssue = "UNSUPPORTED";
+
+            wifiKnown = wm != null;
+
+            int state = wm.getWifiState();
+
+            if (state == WifiManager.WIFI_STATE_UNKNOWN)
+                wifiIssue = "UNKNOWN";
+
+            wifiOn = state == WifiManager.WIFI_STATE_ENABLED;
+
+            if (state == WifiManager.WIFI_STATE_DISABLED) {
+
+                wifi = 0;
+                wifiLight = RED;
+
+            } else if (wifiOn) {
+
+                WifiInfo info = wm.getConnectionInfo();
+
+                if (info != null) {
+
+                    wifiConnected =
+                        info.getSupplicantState() ==
+                        SupplicantState.COMPLETED;
+
+                    int rssi = info.getRssi();
+
+                    if (wifiConnected &&
+                        rssi > -127 && rssi < 0) {
+
+                        wifi = WifiManager.calculateSignalLevel(
+                            rssi, 5
+                        );
+                    }
+                }
+            }
+
+        } catch (RuntimeException e) {
+            WidgetMonitor.log(e);
+
+            if (wifiIssue == null)
+                wifiIssue =
+                    (e instanceof SecurityException
+                    ? "NO PERMISSION" : "UNAVAILABLE");
+        }
+
+        // INTERNET CONNECTION
+
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                context.getSystemService(
+                    Context.CONNECTIVITY_SERVICE
+                );
+
+            for (Network network : cm.getAllNetworks()) {
+
+                NetworkCapabilities caps =
+                    cm.getNetworkCapabilities(network);
+
+                if (caps == null) continue;
+
+                boolean validated = caps.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_VALIDATED
+                );
+
+                if (caps.hasTransport(
                     NetworkCapabilities.TRANSPORT_WIFI)) {
 
                     wifiConnected = true;
@@ -152,7 +518,7 @@ public class FubsWidget extends AppWidgetProvider {
             wifiLight = GREY;
         }
 
-        // CORRECTED TRAFFIC LIGHT POSITIONS
+        // TRAFFIC LIGHT POSITIONS
         // BLUETOOTH | MOBILE DATA | WI-FI
 
         drawLight(canvas, paint, 296, 117, bluetoothLight);
@@ -448,4 +814,4 @@ public class FubsWidget extends AppWidgetProvider {
 
         c.drawText(value, x, y, p);
     }
-                        }
+}
